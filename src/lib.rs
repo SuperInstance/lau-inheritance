@@ -40,7 +40,12 @@ pub struct MakerSignature {
 
 impl MakerSignature {
     /// All values clamped to [0.0, 1.0].
-    pub fn new(patience: f64, precision: f64, playfulness: f64, conservation_priority: f64) -> Self {
+    pub fn new(
+        patience: f64,
+        precision: f64,
+        playfulness: f64,
+        conservation_priority: f64,
+    ) -> Self {
         Self {
             patience: patience.clamp(0.0, 1.0),
             precision: precision.clamp(0.0, 1.0),
@@ -312,8 +317,7 @@ impl InheritanceChain {
         self.artifacts
             .values()
             .filter(|a| {
-                a.original_maker == *maker_id
-                    || (a.current_holder.as_ref() == Some(maker_id))
+                a.original_maker == *maker_id || (a.current_holder.as_ref() == Some(maker_id))
             })
             .collect()
     }
@@ -343,9 +347,7 @@ impl InheritanceChain {
 
     /// The generation depth (generation field) of an artifact.
     pub fn generation_depth(&self, artifact_id: &ArtifactId) -> u32 {
-        self.artifacts
-            .get(artifact_id)
-            .map_or(0, |a| a.generation)
+        self.artifacts.get(artifact_id).map_or(0, |a| a.generation)
     }
 
     /// Artifact with the highest generation value.
@@ -355,7 +357,10 @@ impl InheritanceChain {
 
     /// Number of masterworks.
     pub fn masterwork_count(&self) -> usize {
-        self.artifacts.values().filter(|a| a.is_masterwork()).count()
+        self.artifacts
+            .values()
+            .filter(|a| a.is_masterwork())
+            .count()
     }
 
     /// Aggregate chain statistics.
@@ -712,18 +717,10 @@ mod tests {
             "Chisel",
         );
         let gen1 = chain
-            .inherit(
-                &orig,
-                &MakerId("young-apprentice".to_string()),
-                "Chisel v2",
-            )
+            .inherit(&orig, &MakerId("young-apprentice".to_string()), "Chisel v2")
             .unwrap();
         let gen2 = chain
-            .inherit(
-                &gen1,
-                &MakerId("young-apprentice".to_string()),
-                "Chisel v3",
-            )
+            .inherit(&gen1, &MakerId("young-apprentice".to_string()), "Chisel v3")
             .unwrap();
         let lineage = chain.lineage(&gen2);
         assert_eq!(lineage.len(), 3);
@@ -765,11 +762,7 @@ mod tests {
         );
         assert_eq!(chain.generation_depth(&orig), 0);
         let inherited = chain
-            .inherit(
-                &orig,
-                &MakerId("young-apprentice".to_string()),
-                "Depth 1",
-            )
+            .inherit(&orig, &MakerId("young-apprentice".to_string()), "Depth 1")
             .unwrap();
         assert_eq!(chain.generation_depth(&inherited), 1);
     }
@@ -992,8 +985,26 @@ mod tests {
         assert_eq!(craftsman_arts.len(), 2);
         assert_eq!(apprentice_arts.len(), 1);
         // The inherited artifact is held by the apprentice
-        assert_eq!(chain.artifacts.get(&orig).unwrap().current_holder.as_ref().unwrap(), &MakerId("old-craftsman".to_string()));
-        assert_eq!(chain.artifacts.get(&inherited.unwrap()).unwrap().current_holder.as_ref().unwrap(), &MakerId("young-apprentice".to_string()));
+        assert_eq!(
+            chain
+                .artifacts
+                .get(&orig)
+                .unwrap()
+                .current_holder
+                .as_ref()
+                .unwrap(),
+            &MakerId("old-craftsman".to_string())
+        );
+        assert_eq!(
+            chain
+                .artifacts
+                .get(&inherited.unwrap())
+                .unwrap()
+                .current_holder
+                .as_ref()
+                .unwrap(),
+            &MakerId("young-apprentice".to_string())
+        );
     }
 
     #[test]
