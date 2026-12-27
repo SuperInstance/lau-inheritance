@@ -78,20 +78,23 @@ impl Maker {
     }
 
     pub fn create_artifact(&mut self, _kind: ArtifactKind, name: &str) -> ArtifactId {
-        let id = ArtifactId(format!("{}-{}", name, uuid_v4_simple()));
+        let id = ArtifactId(format!("{}-{}", name, unique_suffix()));
         self.artifacts_created.push(id.clone());
         id
     }
 }
 
-/// Generate a simple unique ID (no external uuid dependency).
-fn uuid_v4_simple() -> String {
+/// Time in nanoseconds plus a counter, so that two calls in the same clock
+/// tick still differ.
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{:020x}", nanos)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("{:020x}-{:x}", nanos, NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +114,10 @@ pub struct Artifact {
     pub condition: f64,
     pub created_tick: u64,
     pub times_used: u32,
+    /// The artifact this one was inherited from. `None` for a new artifact and
+    /// for data saved before 0.2.0, where the parent was not recorded.
+    #[serde(default)]
+    pub parent: Option<ArtifactId>,
 }
 
 impl Artifact {
@@ -120,21 +127,22 @@ impl Artifact {
         wisdom.push(format!(
             "Inherited by {} at generation {}",
             new_name,
-            other.generation + 1
+            other.generation.saturating_add(1)
         ));
 
         Self {
-            id: ArtifactId(format!("{}-{}", new_name, uuid_v4_simple())),
+            id: ArtifactId(format!("{}-{}", new_name, unique_suffix())),
             name: new_name.to_string(),
             kind: other.kind.clone(),
             original_maker: other.original_maker.clone(),
             current_holder: Some(new_maker),
-            generation: other.generation + 1,
+            generation: other.generation.saturating_add(1),
             inherited_wisdom: wisdom,
             skill_requirements: other.skill_requirements.clone(),
             condition: other.condition * 0.95,
             created_tick: other.created_tick,
             times_used: 0,
+            parent: Some(other.id.clone()),
         }
     }
 
@@ -187,20 +195,23 @@ impl InheritanceChain {
         }
     }
 
-    pub fn register_maker(&mut self, maker: Maker) {
+    /// Returns false, and keeps the existing maker, when the id is in use.
+    pub fn register_maker(&mut self, maker: Maker) -> bool {
+        if self.makers.contains_key(&maker.id) {
+            return false;
+        }
         self.makers.insert(maker.id.clone(), maker);
+        true
     }
 
+    /// `None` when the maker is not registered.
     pub fn create_artifact(
         &mut self,
         maker_id: &MakerId,
         kind: ArtifactKind,
         name: &str,
-    ) -> ArtifactId {
-        let maker = self
-            .makers
-            .get_mut(maker_id)
-            .expect("maker must be registered before creating artifacts");
+    ) -> Option<ArtifactId> {
+        let maker = self.makers.get_mut(maker_id)?;
         let id = maker.create_artifact(kind.clone(), name);
 
         let artifact = Artifact {
@@ -215,13 +226,15 @@ impl InheritanceChain {
             condition: 1.0,
             created_tick: 0,
             times_used: 0,
+            parent: None,
         };
 
         self.artifacts.insert(id.clone(), artifact);
-        id
+        Some(id)
     }
 
     /// Inherit an artifact: create a new copy owned by `new_maker_id`.
+    /// `None` when the artifact or the maker is unknown.
     pub fn inherit(
         &mut self,
         artifact_id: &ArtifactId,
@@ -229,13 +242,14 @@ impl InheritanceChain {
         new_name: &str,
     ) -> Option<ArtifactId> {
         let original = self.artifacts.get(artifact_id)?;
-        let new_id = ArtifactId(format!("{}-{}", new_name, uuid_v4_simple()));
+        let maker = self.makers.get_mut(new_maker_id)?;
+        let new_id = ArtifactId(format!("{}-{}", new_name, unique_suffix()));
 
         let mut wisdom = original.inherited_wisdom.clone();
         wisdom.push(format!(
             "Passed to {} at generation {}",
             new_name,
-            original.generation + 1
+            original.generation.saturating_add(1)
         ));
 
         let inherited = Artifact {
@@ -244,18 +258,16 @@ impl InheritanceChain {
             kind: original.kind.clone(),
             original_maker: original.original_maker.clone(),
             current_holder: Some(new_maker_id.clone()),
-            generation: original.generation + 1,
+            generation: original.generation.saturating_add(1),
             inherited_wisdom: wisdom,
             skill_requirements: original.skill_requirements.clone(),
             condition: (original.condition * 0.95).clamp(0.0, 1.0),
             created_tick: original.created_tick,
             times_used: 0,
+            parent: Some(artifact_id.clone()),
         };
 
-        if let Some(maker) = self.makers.get_mut(new_maker_id) {
-            maker.artifacts_created.push(new_id.clone());
-        }
-
+        maker.artifacts_created.push(new_id.clone());
         self.artifacts.insert(new_id.clone(), inherited);
         Some(new_id)
     }
@@ -272,44 +284,40 @@ impl InheritanceChain {
         }
     }
 
-    /// Trace the lineage back to the original artifact.
+    /// The artifact and its recorded ancestors, oldest first.
     pub fn lineage(&self, artifact_id: &ArtifactId) -> Vec<&Artifact> {
         let mut chain: Vec<&Artifact> = Vec::new();
-        let current = self.artifacts.get(artifact_id);
-
-        if let Some(start) = current {
-            let original_maker = &start.original_maker;
-            let kind_name = format!("{:?}", start.kind);
-
-            let mut candidates: Vec<&Artifact> = self
-                .artifacts
-                .values()
-                .filter(|a| {
-                    a.original_maker == *original_maker && format!("{:?}", a.kind) == kind_name
-                })
-                .collect();
-
-            candidates.sort_by_key(|a| a.generation);
-
-            for a in &candidates {
-                chain.push(*a);
-                if a.id == *artifact_id {
-                    break;
-                }
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.artifacts.get(artifact_id);
+        // `seen` stops a loop in hand-edited or loaded data.
+        while let Some(a) = next {
+            if !seen.insert(&a.id) {
+                break;
             }
+            chain.push(a);
+            next = a.parent.as_ref().and_then(|p| self.artifacts.get(p));
         }
-
+        chain.reverse();
         chain
     }
 
-    /// Record that `apprentice` studies under `mentor`.
-    pub fn apprentice_to(&mut self, apprentice_id: &MakerId, mentor_id: &MakerId) {
-        if let Some(mentor) = self.makers.get_mut(mentor_id) {
-            mentor.apprentices.push(apprentice_id.clone());
+    /// Record that `apprentice` studies under `mentor`. Returns false, and
+    /// changes nothing, when either is unknown, they are the same maker, or
+    /// this apprenticeship is already recorded.
+    pub fn apprentice_to(&mut self, apprentice_id: &MakerId, mentor_id: &MakerId) -> bool {
+        if apprentice_id == mentor_id || !self.makers.contains_key(apprentice_id) {
+            return false;
+        }
+        match self.makers.get_mut(mentor_id) {
+            Some(mentor) if !mentor.apprentices.contains(apprentice_id) => {
+                mentor.apprentices.push(apprentice_id.clone());
+            }
+            _ => return false,
         }
         if let Some(apprentice) = self.makers.get_mut(apprentice_id) {
             apprentice.apprentice_under(mentor_id);
         }
+        true
     }
 
     /// All artifacts created by (or currently held by) a maker.
@@ -352,7 +360,9 @@ impl InheritanceChain {
 
     /// Artifact with the highest generation value.
     pub fn most_inherited(&self) -> Option<&Artifact> {
-        self.artifacts.values().max_by_key(|a| a.generation)
+        self.artifacts
+            .values()
+            .max_by_key(|a| (a.generation, &a.id.0))
     }
 
     /// Number of masterworks.
@@ -494,6 +504,7 @@ mod tests {
             condition: 1.0,
             created_tick: 0,
             times_used: 0,
+            parent: None,
         };
         art.use_artifact();
         assert_eq!(art.times_used, 1);
@@ -514,6 +525,7 @@ mod tests {
             condition: 0.9,
             created_tick: 100,
             times_used: 5,
+            parent: None,
         };
         let inherited = Artifact::inherit_from(
             &original,
@@ -542,6 +554,7 @@ mod tests {
             condition: 0.9,
             created_tick: 0,
             times_used: 0,
+            parent: None,
         };
         assert!(master.is_masterwork());
 
@@ -572,6 +585,7 @@ mod tests {
             condition: 1.0,
             created_tick: 0,
             times_used: 0,
+            parent: None,
         };
         art.add_wisdom("Test wisdom".to_string());
         assert_eq!(art.inherited_wisdom.len(), 1);
@@ -592,6 +606,7 @@ mod tests {
             condition: 0.005,
             created_tick: 0,
             times_used: 0,
+            parent: None,
         };
         for _ in 0..10 {
             art.use_artifact();
@@ -629,22 +644,26 @@ mod tests {
     #[test]
     fn test_register_and_create_artifact() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "The Voyage",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "The Voyage",
+            )
+            .unwrap();
         assert!(chain.artifacts.contains_key(&id));
     }
 
     #[test]
     fn test_inherit_artifact() {
         let mut chain = setup_chain();
-        let orig_id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Technique,
-            "Whittling Way",
-        );
+        let orig_id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Technique,
+                "Whittling Way",
+            )
+            .unwrap();
         let new_id = chain.inherit(
             &orig_id,
             &MakerId("young-apprentice".to_string()),
@@ -673,11 +692,13 @@ mod tests {
     #[test]
     fn test_inherit_tracking_wisdom() {
         let mut chain = setup_chain();
-        let orig_id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Chisel",
-        );
+        let orig_id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Chisel",
+            )
+            .unwrap();
         chain.add_wisdom(&orig_id, "A sharp tool is a safe tool.".to_string());
         let inherited_id = chain
             .inherit(
@@ -694,11 +715,13 @@ mod tests {
     #[test]
     fn test_add_wisdom_and_use() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Song,
-            "Ballad of the Anvil",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Song,
+                "Ballad of the Anvil",
+            )
+            .unwrap();
         chain.add_wisdom(&id, "Let the hammer sing.".to_string());
         let art = chain.artifacts.get(&id).unwrap();
         assert_eq!(art.inherited_wisdom.len(), 1);
@@ -711,11 +734,13 @@ mod tests {
     #[test]
     fn test_lineage() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Chisel",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Chisel",
+            )
+            .unwrap();
         let gen1 = chain
             .inherit(&orig, &MakerId("young-apprentice".to_string()), "Chisel v2")
             .unwrap();
@@ -731,11 +756,13 @@ mod tests {
     #[test]
     fn test_maker_artifacts_original() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Recipe,
-            "Panacea",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Recipe,
+                "Panacea",
+            )
+            .unwrap();
         let arts = chain.maker_artifacts(&MakerId("old-craftsman".to_string()));
         assert!(arts.iter().any(|a| a.id == id));
     }
@@ -755,11 +782,13 @@ mod tests {
     #[test]
     fn test_generation_depth() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Depth Test",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Depth Test",
+            )
+            .unwrap();
         assert_eq!(chain.generation_depth(&orig), 0);
         let inherited = chain
             .inherit(&orig, &MakerId("young-apprentice".to_string()), "Depth 1")
@@ -770,11 +799,13 @@ mod tests {
     #[test]
     fn test_most_inherited() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "A",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "A",
+            )
+            .unwrap();
         let x1 = chain
             .inherit(&orig, &MakerId("young-apprentice".to_string()), "B")
             .unwrap();
@@ -802,6 +833,7 @@ mod tests {
                 condition: 0.9,
                 created_tick: 0,
                 times_used: 0,
+                parent: None,
             },
         );
         assert_eq!(chain.masterwork_count(), 1);
@@ -820,16 +852,20 @@ mod tests {
     #[test]
     fn test_chain_stats_with_data() {
         let mut chain = setup_chain();
-        let _id1 = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Chisel",
-        );
-        let _id2 = chain.create_artifact(
-            &MakerId("young-apprentice".to_string()),
-            ArtifactKind::Song,
-            "Hum",
-        );
+        let _id1 = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Chisel",
+            )
+            .unwrap();
+        let _id2 = chain
+            .create_artifact(
+                &MakerId("young-apprentice".to_string()),
+                ArtifactKind::Song,
+                "Hum",
+            )
+            .unwrap();
         let stats = chain.chain_stats();
         assert_eq!(stats.total_makers, 2);
         assert_eq!(stats.total_artifacts, 2);
@@ -892,6 +928,7 @@ mod tests {
             condition: 0.85,
             created_tick: 42,
             times_used: 10,
+            parent: None,
         };
         let json = serde_json::to_string(&art).unwrap();
         let deserialized: Artifact = serde_json::from_str(&json).unwrap();
@@ -903,11 +940,13 @@ mod tests {
     #[test]
     fn test_chain_serde_roundtrip() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Recipe,
-            "Herbal Tonic",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Recipe,
+                "Herbal Tonic",
+            )
+            .unwrap();
         let _inherited = chain.inherit(
             &id,
             &MakerId("young-apprentice".to_string()),
@@ -950,11 +989,13 @@ mod tests {
     #[test]
     fn test_inherit_condition_decay() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Blueprint,
-            "Bridge Plans",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Blueprint,
+                "Bridge Plans",
+            )
+            .unwrap();
         let inherited = chain
             .inherit(
                 &orig,
@@ -969,11 +1010,13 @@ mod tests {
     #[test]
     fn test_maker_artifacts_held() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Song,
-            "Anvil's Echo",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Song,
+                "Anvil's Echo",
+            )
+            .unwrap();
         let inherited = chain.inherit(
             &orig,
             &MakerId("young-apprentice".to_string()),
@@ -1010,11 +1053,13 @@ mod tests {
     #[test]
     fn test_maker_artifacts_includes_both_original_and_held() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("young-apprentice".to_string()),
-            ArtifactKind::Technique,
-            "Quick Sketch",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("young-apprentice".to_string()),
+                ArtifactKind::Technique,
+                "Quick Sketch",
+            )
+            .unwrap();
         let arts = chain.maker_artifacts(&MakerId("young-apprentice".to_string()));
         assert!(arts.iter().any(|a| a.id == id));
     }
@@ -1022,11 +1067,13 @@ mod tests {
     #[test]
     fn test_lineage_single() {
         let mut chain = setup_chain();
-        let orig = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Solo",
-        );
+        let orig = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Solo",
+            )
+            .unwrap();
         let lineage = chain.lineage(&orig);
         assert_eq!(lineage.len(), 1);
         assert_eq!(lineage[0].name, "Solo");
@@ -1048,11 +1095,13 @@ mod tests {
     #[test]
     fn test_double_inherit_deep_chain() {
         let mut chain = setup_chain();
-        let a = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Story,
-            "Tale of the First Forge",
-        );
+        let a = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Story,
+                "Tale of the First Forge",
+            )
+            .unwrap();
         let b = chain
             .inherit(&a, &MakerId("young-apprentice".to_string()), "Tale Retold")
             .unwrap();
@@ -1088,11 +1137,13 @@ mod tests {
     #[test]
     fn test_stats_proper_counts() {
         let mut chain = setup_chain();
-        let a = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Blueprint,
-            "Workshop Plans",
-        );
+        let a = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Blueprint,
+                "Workshop Plans",
+            )
+            .unwrap();
         chain.add_wisdom(&a, "Measure twice.".to_string());
         chain.add_wisdom(&a, "Cut once.".to_string());
         let stats = chain.chain_stats();
@@ -1103,11 +1154,13 @@ mod tests {
     #[test]
     fn test_artifact_use_with_chain() {
         let mut chain = setup_chain();
-        let id = chain.create_artifact(
-            &MakerId("old-craftsman".to_string()),
-            ArtifactKind::Tool,
-            "Mallet",
-        );
+        let id = chain
+            .create_artifact(
+                &MakerId("old-craftsman".to_string()),
+                ArtifactKind::Tool,
+                "Mallet",
+            )
+            .unwrap();
         chain.use_artifact(&id);
         chain.use_artifact(&id);
         let art = chain.artifacts.get(&id).unwrap();

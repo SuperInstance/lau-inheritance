@@ -45,7 +45,7 @@ These signatures are metadata for now but designed to influence future crafting 
 
 ```toml
 [dependencies]
-lau-inheritance = "0.1"
+lau-inheritance = "0.2"
 ```
 
 Or:
@@ -78,7 +78,7 @@ let chisel = chain.create_artifact(
     &MakerId("old-craftsman".to_string()),
     ArtifactKind::Tool,
     "Master Chisel",
-);
+).unwrap();
 
 // 3. Add wisdom
 chain.add_wisdom(&chisel, "A sharp tool is a safe tool.".to_string());
@@ -175,6 +175,7 @@ pub struct Artifact {
     pub condition: f64,        // 0.0–1.0
     pub created_tick: u64,
     pub times_used: u32,
+    pub parent: Option<ArtifactId>,
 }
 ```
 
@@ -190,13 +191,13 @@ pub struct Artifact {
 | Method | Description |
 |---|---|
 | `new()` / `default()` | Empty chain. |
-| `register_maker(maker)` | Add a maker to the registry. |
-| `create_artifact(maker_id, kind, name)` | Maker creates an artifact (generation 0, condition 1.0). |
-| `inherit(artifact_id, new_maker_id, new_name)` | Create inherited copy. Returns `None` if artifact doesn't exist. |
+| `register_maker(maker)` | Add a maker. `false` if the id is in use. |
+| `create_artifact(maker_id, kind, name)` | Maker creates an artifact (generation 0, condition 1.0). `None` if the maker is unknown. |
+| `inherit(artifact_id, new_maker_id, new_name)` | Create inherited copy. Returns `None` if the artifact or maker doesn't exist. |
 | `add_wisdom(artifact_id, wisdom)` | Append wisdom to an artifact. |
 | `use_artifact(artifact_id)` | Use an artifact (decay condition). |
-| `lineage(artifact_id)` | Trace back through generations, sorted by generation. |
-| `apprentice_to(apprentice_id, mentor_id)` | Register apprenticeship (adds to mentor's list, increments apprentice's generation). |
+| `lineage(artifact_id)` | The artifact and its ancestors, oldest first. |
+| `apprentice_to(apprentice_id, mentor_id)` | Register apprenticeship once (adds to mentor's list, increments apprentice's generation). `false` if refused. |
 | `maker_artifacts(maker_id)` | All artifacts where maker is original_maker OR current_holder. |
 | `apprentice_tree(maker_id)` | Recursive descent of all apprentices (DFS). |
 | `generation_depth(artifact_id)` | The generation field of an artifact. |
@@ -261,7 +262,7 @@ Each inheritance appends one automatic wisdom entry. Makers can add more via `ad
 
 ### Lineage Tracing
 
-The `lineage()` method finds all artifacts sharing the same `original_maker` and `kind`, sorted by generation, up to and including the target artifact. This is an approximation — it doesn't follow a strict parent-child chain but rather groups by (maker, kind).
+Each inherited artifact records its `parent`. `lineage()` follows those links. Data saved before 0.2.0 has no parent links, so there the lineage is only the artifact itself.
 
 ### Apprenticeship Tree
 
@@ -269,7 +270,7 @@ The `lineage()` method finds all artifacts sharing the same `original_maker` and
 
 ### ID Generation
 
-Artifact IDs are `{name}-{hex-timestamp}` where the hex is the nanosecond timestamp formatted as a 20-character hex string.
+Artifact IDs are `{name}-{hex-timestamp}-{counter}`: a nanosecond timestamp and a per-process counter.
 
 ---
 
@@ -311,7 +312,7 @@ where $A$ is the set of all artifacts.
 
 ## Testing
 
-**42 tests** covering:
+Tests cover:
 
 - Maker creation, apprenticeship, artifact creation, signature clamping
 - Artifact use decay, inheritance, wisdom accumulation, masterwork detection
